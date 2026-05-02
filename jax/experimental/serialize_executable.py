@@ -50,7 +50,13 @@ def deserialize_and_load(serialized,
                          out_tree,
                          backend: str | xc.Client | None = None,
                          execution_devices: Sequence[xc.Device] | None = None):
-  """Constructs a jax.stages.Compiled from a serialized executable."""
+  """Constructs a jax.stages.Compiled from a serialized executable.
+
+  Warning:
+    This function uses pickle to deserialize the provided bytes. Only load
+    serialized executables from trusted sources. Loading data from an untrusted
+    source can lead to arbitrary code execution.
+  """
 
   if backend is None or isinstance(backend, str):
     backend = jax.devices(backend)[0].client
@@ -93,6 +99,21 @@ class _JaxPjrtPickler(pickle.Pickler):
       return ('client',)
 
 
+# Modules allowed during pickle deserialization of JAX executables.
+# This allowlist prevents arbitrary code execution via crafted pickle payloads
+# (CWE-502). Only classes from known-safe JAX, numpy, and Python built-in
+# modules can be instantiated during unpickling.
+_PICKLE_ALLOWED_MODULE_ROOTS = frozenset({
+    'jax',
+    'jaxlib',
+    'numpy',
+    'builtins',
+    'collections',
+    'functools',
+    'operator',
+})
+
+
 class _JaxPjrtUnpickler(pickle.Unpickler):
 
   def __init__(self, file, backend, execution_devices=None):
@@ -110,6 +131,23 @@ class _JaxPjrtUnpickler(pickle.Unpickler):
             f'{(device_backend.platform, device_backend.platform_version)}')
     self.devices_by_id = {d.id: d for d in execution_devices}
     self.execution_devices = xc.DeviceList(tuple(execution_devices))
+
+  def find_class(self, module: str, name: str):
+    """Restrict deserialization to known-safe modules only.
+
+    Overrides pickle.Unpickler.find_class() to prevent arbitrary code
+    execution via crafted pickle payloads. Without this restriction,
+    any Python class (including os.system, subprocess.Popen, etc.) could
+    be instantiated during unpickling.
+    """
+    module_root = module.split('.')[0]
+    if module_root not in _PICKLE_ALLOWED_MODULE_ROOTS:
+      raise pickle.UnpicklingError(
+          f"Refusing to deserialize class '{module}.{name}': module "
+          f"'{module_root}' is not in the allowlist. Only load serialized "
+          f"JAX executables from trusted sources."
+      )
+    return super().find_class(module, name)
 
   def persistent_load(self, pid):
     if pid[0] == 'exec':
